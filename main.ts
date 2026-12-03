@@ -24,9 +24,22 @@ import { Solver, parsePuzzle, verifyGrid, gridText, hashText } from './solver.mj
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// Total work budget for the whole set, in line-solve units. Calibrated so
-// the full set finishes well inside the 60 s wall on one CPU.
-const TOTAL_WORK = 560000;
+// Total work budget for the whole set, in work units (line solves, with
+// local-search moves and decimation scans charged at their measured
+// line-solve equivalents). Calibrated by timing the practice set: the
+// full set finishes in roughly a quarter of the 60 s wall on one CPU,
+// leaving room for a slower sandbox and a harder drawn set.
+const TOTAL_WORK = 320000;
+
+// Per-puzzle budget tiers by cell count. The 40-50-side puzzles carry
+// the deepest floor (they are the ones search actually cracks); the
+// 60-70-side puzzles get a tight cap, since their pipeline phases burn
+// the most wall time per work unit and deep search there rarely pays.
+function tier(n) {
+  if (n <= 900) return { floor: 35000, cap: 70000 };
+  if (n <= 2500) return { floor: 160000, cap: 190000 };
+  return { floor: 28000, cap: 48000 };
+}
 
 const ids = readdirSync(I).sort();
 const puzzles = [];
@@ -46,17 +59,22 @@ puzzles.sort((a, b) => a.n - b.n || (a.id < b.id ? -1 : 1));
 let remainingWork = TOTAL_WORK;
 let remainingCells = puzzles.reduce((s, q) => s + q.n, 0);
 for (const q of puzzles) {
-  const floorShare = q.n <= 2500 ? 240000 : 60000;
-  const share = Math.max(floorShare, Math.floor((remainingWork * q.n) / Math.max(1, remainingCells)));
+  const t = tier(q.n);
+  const propShare = Math.floor((remainingWork * q.n) / Math.max(1, remainingCells));
+  const share = Math.min(t.cap, Math.max(t.floor, propShare), remainingWork);
   const solver = new Solver(q.p);
   const seed = hashText(q.text);
   let grid = null;
-  try {
-    grid = solver.solve(seed, share);
-  } catch {
-    grid = null;
+  // A share too small to fund even propagation plus a short search
+  // skips straight to the cheap fallback below.
+  if (share >= 5000) {
+    try {
+      grid = solver.solve(seed, share);
+    } catch {
+      grid = null;
+    }
   }
-  remainingWork -= Math.min(share, solver.work);
+  remainingWork = Math.max(0, remainingWork - solver.work);
   remainingCells -= q.n;
   if (grid && verifyGrid(q.p, grid)) {
     writeFileSync(join(O, q.id, 'solution.txt'), gridText(q.p, grid));
@@ -64,9 +82,12 @@ for (const q of puzzles) {
   }
   // Unsolved: keep the best format-valid grid we have (local-search best
   // from the attempt, or a short fallback search if budget remains).
+  // Fallback moves are charged to the same work budget as the search.
   try {
-    const moves = remainingWork > 40000 ? 4000 : 0;
+    const moves = remainingWork > 30000 ? (q.n > 2500 ? 1000 : 3000) : 0;
+    const workBefore = solver.work;
     const fb = solver.fallback(seed, moves);
+    remainingWork = Math.max(0, remainingWork - (solver.work - workBefore));
     if (fb) writeFileSync(join(O, q.id, 'solution.txt'), gridText(q.p, fb));
   } catch {
     // The all-empty fallback written above stays in place.

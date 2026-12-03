@@ -1913,7 +1913,8 @@ class Solver {
     return [costF, costE];
   }
 
-  localSearch(partial, maxMoves, seed, noise) {
+  localSearch(partial, maxMoves, seed, noise, workCap = Infinity) {
+    const lsStartWork = this.work;
     const rng = mulberry32(seed);
     const g = partial.slice();
     this.refreshStats(g);
@@ -1957,6 +1958,11 @@ class Solver {
       }
     };
     for (let move = 0; move < maxMoves && total > 0; move++) {
+      // Charge each move to the work budget (a move costs roughly two
+      // line-table DPs plus delta evaluation), so local search cannot
+      // burn wall time outside the budget that bounds the whole run.
+      this.work += 4;
+      if (this.work - lsStartWork > workCap) break;
       // Pick a random violated line.
       let line = -1;
       for (let tries = 0; tries < 30; tries++) {
@@ -2119,20 +2125,30 @@ class Solver {
 
   // One randomized decimation run: repeatedly fix a most-confident cell
   // (seeded pick among the top few) and propagate. Returns the grid.
-  decimateRun(base, rng, maxFixes) {
+  decimateRun(base, rng, maxFixes, workLimit = Infinity) {
     const g = base.slice();
     let fixes = 0;
     while (fixes < maxFixes) {
+      if (this.work > workLimit) break;
       this.recount(g);
-      const cands = [];
+      // Charge the O(N) candidate scan to the work budget; without it
+      // decimation burns several times its counted line solves.
+      this.work += Math.max(6, (this.N / 200) | 0);
+      // Top 5 by confidence (ties: lower index first), selected in one
+      // pass — same order a full sort would give, without the sort cost.
+      const top = [];
       for (let i = 0; i < this.N; i++) {
         if (g[i] !== UNK) continue;
         const pr = this.cellProb(i);
-        cands.push([Math.abs(pr - 0.5), i, pr]);
+        const conf = Math.abs(pr - 0.5);
+        let pos = top.length;
+        while (pos > 0 && top[pos - 1][0] < conf) pos--;
+        if (pos < 5) {
+          top.splice(pos, 0, [conf, i, pr]);
+          if (top.length > 5) top.length = 5;
+        }
       }
-      if (cands.length === 0) break;
-      cands.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
-      const top = cands.slice(0, 5);
+      if (top.length === 0) break;
       const pick = top[(rng() * top.length) | 0];
       g[pick[1]] = pick[2] >= 0.5 ? FIL : EMP;
       fixes++;
@@ -2146,12 +2162,14 @@ class Solver {
   // Ensemble decimation: several jittered runs vote on cell values;
   // the votes become prior odds for DFS branching. Returns a solved
   // grid if a run finds one, else null (priors set on this.priorOdds).
-  ensemblePriors(base, seedBase, runs) {
+  ensemblePriors(base, seedBase, runs, workCap = Infinity) {
+    const startWork = this.work;
     const votes = new Int32Array(this.N);
     const fixedCount = new Int32Array(this.N);
     for (let r = 0; r < runs; r++) {
+      if (this.work - startWork > workCap) break;
       this.markAllDirty();
-      const res = this.decimateRun(base, mulberry32((seedBase ^ Math.imul(r + 1, 40503)) >>> 0), 1400);
+      const res = this.decimateRun(base, mulberry32((seedBase ^ Math.imul(r + 1, 40503)) >>> 0), 900, startWork + workCap);
       if (res.solved) return res.g;
       for (let i = 0; i < this.N; i++) {
         if (base[i] === UNK && res.g[i] !== UNK) {
@@ -2365,8 +2383,12 @@ class Solver {
   solveLarge(base, seedBase, budgetWork) {
     const startWork = this.work;
     const remaining = () => budgetWork - (this.work - startWork);
-    const ens = this.ensemblePriors(base, seedBase, 5);
-    if (ens) return ens;
+    // Ensemble priors are worth their cost only when the budget can
+    // still fund the phases that consume them.
+    if (budgetWork >= 40000) {
+      const ens = this.ensemblePriors(base, seedBase, 3, (budgetWork * 0.35) | 0);
+      if (ens) return ens;
+    }
     this.recount(base);
     const start = base.slice();
     const prArr = new Float64Array(this.N);
@@ -2379,7 +2401,8 @@ class Solver {
       prArr[i] = pr;
       if (start[i] === UNK) start[i] = pr >= 0.5 ? FIL : EMP;
     }
-    let r = this.localSearch(start, Math.min(30000, Math.max(8000, (budgetWork / 10) | 0)), (seedBase ^ 0x9e3779b9) >>> 0, 0.15);
+    const lsWork = Math.min(16000, Math.max(3000, (remaining() / 4) | 0));
+    let r = this.localSearch(start, (lsWork / 4) | 0, (seedBase ^ 0x9e3779b9) >>> 0, 0.15, lsWork);
     if (r) return r;
     if (!this.lsBest) return this.searchWithRestarts(base, Math.max(0, remaining()), seedBase, 60000);
     const lsBest = this.lsBest.slice();
@@ -2392,13 +2415,13 @@ class Solver {
     agree.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
     const confOf = new Map(agree.map(([c, i]) => [i, c]));
     const cells = agree.slice(0, 2600).map(([, i, v]) => [i, v]);
-    let g = this.fixByBisection(base, cells, Math.min(45000, Math.max(15000, (budgetWork / 3) | 0)));
+    let g = this.fixByBisection(base, cells, Math.min(20000, Math.max(4000, (remaining() / 4) | 0)));
     if (this.countUnknown(g) === 0) return verifyGrid(this.p, g) ? g : null;
     let fixed = cells.filter(([i, v]) => g[i] === v);
     for (let round = 0; round < 3; round++) {
       for (let iter = 0; iter < 240; iter++) {
-        if (remaining() < 20000) break;
-        const core = this.extractCoreDFS(base, fixed, 30000);
+        if (remaining() < 12000) break;
+        const core = this.extractCoreDFS(base, fixed, Math.min(30000, Math.max(6000, remaining())));
         if (core instanceof Int8Array) return core;
         if (!core) break;
         core.sort((a, b) => (confOf.get(a) ?? 0) - (confOf.get(b) ?? 0));
@@ -2407,7 +2430,7 @@ class Solver {
       }
       g = base.slice();
       for (const [i, v] of fixed) g[i] = v;
-      const st = this.propagate(g, null, 100000);
+      const st = this.propagate(g, null, Math.min(100000, Math.max(4000, remaining())));
       if (st === 'solved') return g;
       if (st === 'contradiction') break;
       const beforeWork = this.work;
@@ -2417,10 +2440,11 @@ class Solver {
       // run more core-repair rounds. A long search means it is likely
       // sound but hard; fall through to the generic phases.
       if (this.work - beforeWork > 60000) break;
-      if (remaining() < 20000) break;
+      if (remaining() < 12000) break;
     }
-    if (remaining() > 60000) {
-      r = this.localSearch(base, Math.min(25000, Math.max(6000, (remaining() / 8) | 0)), (seedBase ^ 0x27d4eb2f) >>> 0, 0.3);
+    if (remaining() > 20000) {
+      const lsWork2 = Math.min(12000, Math.max(3000, (remaining() / 4) | 0));
+      r = this.localSearch(base, (lsWork2 / 4) | 0, (seedBase ^ 0x27d4eb2f) >>> 0, 0.3, lsWork2);
       if (r) return r;
     }
     if (remaining() > 0) {
@@ -2456,8 +2480,9 @@ class Solver {
     // Phase C: local search (several seeds / noise levels).
     const noises = [0, 0.15, 0.35, 0.6];
     for (let s = 0; s < noises.length; s++) {
-      if (remaining() < 20000) break;
-      r = this.localSearch(base, Math.min(25000, Math.max(4000, (remaining() / 6) | 0)), (seedBase ^ Math.imul(s + 1, 2246822519)) >>> 0, noises[s]);
+      if (remaining() < 12000) break;
+      const lsWork = Math.min(16000, Math.max(3000, (remaining() / 8) | 0));
+      r = this.localSearch(base, (lsWork / 4) | 0, (seedBase ^ Math.imul(s + 1, 2246822519)) >>> 0, noises[s], lsWork);
       if (r) return r;
     }
     // Phase D: longer DFS.
@@ -2467,8 +2492,9 @@ class Solver {
     }
     // Phase G: local search, longer.
     for (let s = 0; s < 3; s++) {
-      if (remaining() < 20000) break;
-      r = this.localSearch(base, Math.min(50000, Math.max(4000, (remaining() / 4) | 0)), (seedBase ^ Math.imul(s + 11, 3266489917)) >>> 0, 0.25 + 0.2 * s);
+      if (remaining() < 12000) break;
+      const lsWork = Math.min(20000, Math.max(3000, (remaining() / 6) | 0));
+      r = this.localSearch(base, (lsWork / 4) | 0, (seedBase ^ Math.imul(s + 11, 3266489917)) >>> 0, 0.25 + 0.2 * s, lsWork);
       if (r) return r;
     }
     return null;
@@ -2479,7 +2505,7 @@ class Solver {
     this.propagate(grid, null, 100000);
     if (moves === 0 && this.lsBest) return this.lsBest;
     if (moves > 0) {
-      const r = this.localSearch(grid, moves, seedBase ^ 0x27d4eb2f, 0.1);
+      const r = this.localSearch(grid, moves, seedBase ^ 0x27d4eb2f, 0.1, moves * 4);
       if (r) return r;
       if (this.lsBest) return this.lsBest;
     }
